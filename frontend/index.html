@@ -255,10 +255,10 @@ async function loadWeather() {
     $('h-cond').textContent = `${w.city} · ${w.condition}`;
     const obs = new Date(w.observed_at).toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' });
     $('h-meta').textContent = w.is_live
-      ? `${obs} 관측 · 격자 ${w.grid} · 강수 ${w.precipitation || '없음'}`
-      : `${obs} 기준 · 기상청 연결 실패로 대체 데이터 사용`;
+      ? `${obs} 관측 · ${w.source} · 격자 ${w.grid} · 강수 ${w.precipitation || '없음'}`
+      : `${obs} 기준 · ${w.source}`;
     $('h-pill').className = w.is_live ? 'pill' : 'pill fallback';
-    $('h-source').textContent = w.is_live ? 'LIVE · 기상청' : w.source;
+    $('h-source').textContent = w.is_live ? 'LIVE · KMA' : '대체 데이터';
     $('s-hum').textContent = fmt(w.humidity, '%');
     $('s-wind').textContent = `풍속 ${fmt(w.wind_speed, ' m/s')} · 1h 강수 ${w.rain_1h ?? '-'}`;
     const temps = w.trend.map(p => p.temperature);

@@ -80,9 +80,9 @@ async def lifespan(_: FastAPI):
     db.init_db()
     add_log("system", f"SQLite 준비 완료 — {db.DB_PATH.name} ({db.count_weather_logs()}건)")
     if config.KMA_SERVICE_KEY:
-        add_log("system", f"기상청 API 연동 — 격자 nx={config.KMA_NX}, ny={config.KMA_NY}")
+        add_log("system", f"Korea Meteorological Administration (KMA) 연동 — getUltraSrtNcst, nx={config.KMA_NX}, ny={config.KMA_NY}")
     else:
-        add_log("system", "KMA_SERVICE_KEY 미설정 → Open-Meteo 로 대체", "WARN")
+        add_log("system", "KMA_SERVICE_KEY 미설정 — .env 에 기상청 인증키를 넣어주세요 (샘플 데이터 표시 중)", "ERROR")
     add_log("system", "myAISky sandbox booted — 24/7 monitoring active")
     task = asyncio.create_task(auto_collector())
     yield
@@ -154,7 +154,7 @@ def api_weather(
     lon: float = Query(DEFAULT_LON, ge=-180, le=180, description="경도"),
     city: str = Query(DEFAULT_CITY, max_length=50, description="표시용 도시명"),
 ):
-    """현재 날씨 (기상청 실황 우선). 기상청 실측 데이터면 SQLite 에 자동 적재."""
+    """현재 날씨 — Korea Meteorological Administration (KMA) 초단기실황. 실측 데이터는 SQLite 에 자동 적재."""
     weather = get_current_weather(lat, lon, city)
     add_log("weather-agent", f"{city} {weather.temperature}°C · {weather.condition} ({weather.source})")
     if weather.is_live:

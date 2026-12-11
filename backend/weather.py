@@ -1,4 +1,7 @@
-"""기상 데이터 수집: 기상청(KMA) 초단기실황 → Open-Meteo → mock 순으로 폴백."""
+"""기상 데이터 수집: 기상청(Korea Meteorological Administration, KMA) 단기예보 조회서비스 전용.
+
+연결 실패 시에는 직전 기상청 관측값(캐시) → 샘플 데이터 순으로 대체한다.
+"""
 
 import math
 import random
@@ -18,6 +21,7 @@ DEFAULT_LAT = 37.5665
 DEFAULT_LON = 126.9780
 HTTP_TIMEOUT = 6
 CACHE_TTL_SEC = 180  # 같은 격자 재요청 시 3분간 캐시 (API 호출량 절약)
+KMA_SOURCE = "Korea Meteorological Administration (KMA)"
 
 # 실패 시 로그를 남길 콜백 (main.py 에서 주입)
 _warn: Callable[[str], None] = lambda msg: None
@@ -137,14 +141,19 @@ def fetch_kma_ultra_ncst(nx: int, ny: int) -> Tuple[Dict[str, str], datetime]:
     return {it["category"]: it["obsrValue"] for it in items}, base
 
 
-def fetch_kma_sky(nx: int, ny: int) -> Optional[str]:
-    """초단기예보(getUltraSrtFcst)에서 가장 가까운 시각의 하늘상태(SKY) 코드. 실황에는 SKY 가 없음."""
-    t = now_kst()
-    if t.minute < 45:  # HH30 발표분은 HH:45 이후 제공
-        t -= timedelta(hours=1)
-    base = t.replace(minute=30, second=0, microsecond=0)
+def fetch_kma_sky(nx: int, ny: int, obs_time: datetime) -> Optional[str]:
+    """초단기예보(getUltraSrtFcst)에서 관측 시각(obs_time)에 해당하는 하늘상태(SKY) 코드.
+
+    실황에는 SKY 가 없으므로, 관측 1시간 전 HH:30 발표분(관측 시각 포함, 이미 제공됨)을 사용해
+    같은 관측 시각에는 항상 같은 값이 나오도록 한다.
+    """
+    base = (obs_time - timedelta(hours=1)).replace(minute=30)
     items = _kma_get("getUltraSrtFcst", base, nx, ny, 60)
+    target = obs_time.strftime("%Y%m%d%H00")
     skies = sorted((it["fcstDate"] + it["fcstTime"], it["fcstValue"]) for it in items if it["category"] == "SKY")
+    for when, value in skies:
+        if when == target:
+            return value
     return skies[0][1] if skies else None
 
 
@@ -169,6 +178,7 @@ def kma_condition(pty: str, sky: Optional[str]) -> str:
 
 
 _cache: Dict[Tuple[int, int], Tuple[float, dict]] = {}
+_last_good: Dict[Tuple[int, int], dict] = {}
 _cache_lock = threading.Lock()
 
 
@@ -188,7 +198,7 @@ def fetch_kma_weather(nx: int = KMA_NX, ny: int = KMA_NY) -> Optional[dict]:
 
     sky = None
     try:
-        sky = fetch_kma_sky(nx, ny)
+        sky = fetch_kma_sky(nx, ny, base)
     except Exception as e:  # noqa: BLE001 — 하늘상태는 보조 정보
         _warn(f"기상청 하늘상태 조회 실패: {_safe_error(e)}")
     trend: List[dict] = []
@@ -206,7 +216,7 @@ def fetch_kma_weather(nx: int = KMA_NX, ny: int = KMA_NY) -> Optional[dict]:
         "sky": KMA_SKY.get(sky or ""),
         "precipitation": KMA_PTY.get(pty),
         "rain_1h": values.get("RN1"),
-        "source": "기상청 초단기실황",
+        "source": KMA_SOURCE,
         "is_live": True,
         "grid": f"{nx},{ny}",
         "observed_at": base.isoformat(timespec="seconds"),
@@ -214,54 +224,13 @@ def fetch_kma_weather(nx: int = KMA_NX, ny: int = KMA_NY) -> Optional[dict]:
     }
     with _cache_lock:
         _cache[(nx, ny)] = (time.time(), data)
+        _last_good[(nx, ny)] = data
     return data
 
 
 # ---------------------------------------------------------------------------
-# Open-Meteo (키 불필요) — 현재값 + 시간별 온도 트렌드
+# 대체 데이터 (기상청 연결 실패 시)
 # ---------------------------------------------------------------------------
-WMO_CODES = {
-    0: "맑음", 1: "대체로 맑음", 2: "구름 조금", 3: "흐림", 45: "안개", 48: "서리 안개",
-    51: "약한 이슬비", 53: "이슬비", 55: "강한 이슬비", 61: "약한 비", 63: "비", 65: "강한 비",
-    71: "약한 눈", 73: "눈", 75: "강한 눈", 80: "소나기", 81: "강한 소나기", 82: "폭우",
-    95: "뇌우", 96: "뇌우(우박)", 99: "강한 뇌우(우박)",
-}
-
-
-def fetch_open_meteo(lat: float, lon: float) -> Optional[dict]:
-    params = {
-        "latitude": lat,
-        "longitude": lon,
-        "current": "temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m",
-        "hourly": "temperature_2m",
-        "wind_speed_unit": "ms",
-        "timezone": "Asia/Seoul",
-        "forecast_days": 1,
-    }
-    try:
-        res = requests.get("https://api.open-meteo.com/v1/forecast", params=params, timeout=HTTP_TIMEOUT)
-        res.raise_for_status()
-        data = res.json()
-        cur = data["current"]
-        hourly = data.get("hourly", {})
-        trend = [
-            {"time": ts[-5:], "temperature": temp}
-            for ts, temp in zip(hourly.get("time", []), hourly.get("temperature_2m", []))
-            if temp is not None
-        ]
-        return {
-            "temperature": cur["temperature_2m"],
-            "humidity": cur.get("relative_humidity_2m"),
-            "wind_speed": cur.get("wind_speed_10m"),
-            "condition": WMO_CODES.get(cur.get("weather_code"), "알 수 없음"),
-            "source": "Open-Meteo",
-            "trend": trend,
-        }
-    except Exception as e:  # noqa: BLE001
-        _warn(f"Open-Meteo 실패 → mock 사용: {e.__class__.__name__}")
-        return None
-
-
 def mock_weather() -> dict:
     base = 8 + random.uniform(-2, 2)
     trend = [
@@ -272,14 +241,14 @@ def mock_weather() -> dict:
         "temperature": trend[now_kst().hour]["temperature"],
         "humidity": 55.0,
         "wind_speed": 2.1,
-        "condition": "구름 조금 (샘플)",
-        "source": "mock",
+        "condition": "구름많음 (샘플)",
+        "source": "샘플 데이터 (KMA 연결 실패)",
         "trend": trend,
     }
 
 
 def get_current_weather(lat: float = DEFAULT_LAT, lon: float = DEFAULT_LON, city: str = DEFAULT_CITY) -> WeatherResponse:
-    """현재 날씨: 기상청 실황 → Open-Meteo → mock 순으로 시도."""
+    """현재 날씨: 기상청(KMA) 초단기실황. 실패 시 직전 KMA 관측값 → 샘플 데이터."""
     # 기본 위치(서울)는 설정된 격자(KMA_NX, KMA_NY = 55,127), 다른 위치는 위경도를 격자로 변환
     if (lat, lon) == (DEFAULT_LAT, DEFAULT_LON):
         nx, ny = KMA_NX, KMA_NY
@@ -287,11 +256,12 @@ def get_current_weather(lat: float = DEFAULT_LAT, lon: float = DEFAULT_LON, city
         nx, ny = latlon_to_kma_grid(lat, lon)
 
     data = fetch_kma_weather(nx, ny)
-    if data and not data.get("trend"):  # 기상청 트렌드 실패 시 Open-Meteo 로 보조
-        meteo = fetch_open_meteo(lat, lon)
-        data = dict(data, trend=(meteo or {}).get("trend", []))
     if not data:
-        data = fetch_open_meteo(lat, lon) or mock_weather()
+        last = _last_good.get((nx, ny))
+        if last:  # 직전에 성공한 기상청 관측값을 재사용 (DB 재적재 방지를 위해 is_live=False)
+            data = dict(last, is_live=False, source=f"{KMA_SOURCE} · 최근 관측값")
+        else:
+            data = mock_weather()
 
     fetched = now_kst().isoformat(timespec="seconds")
     return WeatherResponse(
