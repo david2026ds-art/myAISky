@@ -31,6 +31,12 @@ def init_db() -> None:
         conn.executescript(SCHEMA)
 
 
+def find_by_timestamp(timestamp: str) -> Optional[dict]:
+    with closing(get_connection()) as conn:
+        row = conn.execute("SELECT * FROM weather_logs WHERE timestamp = ?", (timestamp,)).fetchone()
+    return dict(row) if row else None
+
+
 def insert_weather_log(temperature: float, condition: str, timestamp: datetime) -> dict:
     """기상 데이터 1건 적재. 값은 파라미터 바인딩(?)으로 전달해 SQL 인젝션을 방지."""
     with closing(get_connection()) as conn, conn:

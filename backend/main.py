@@ -7,8 +7,10 @@ myAISky — AI Weather & Agent Monitoring Dashboard (백엔드 진입점)
     uvicorn backend.main:app --reload         # 직접 실행
 """
 
+import asyncio
 import sys
 from collections import deque
+from datetime import datetime
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import List
@@ -22,6 +24,7 @@ from fastapi.responses import FileResponse  # noqa: E402
 from fastapi.staticfiles import StaticFiles  # noqa: E402
 from pydantic import BaseModel, Field  # noqa: E402
 
+from backend import config  # noqa: E402  (.env 로드)
 from backend import database as db  # noqa: E402
 from backend.weather import (  # noqa: E402
     DEFAULT_CITY,
@@ -60,12 +63,30 @@ set_warning_logger(lambda msg: add_log("weather-agent", msg, "WARN"))
 # ---------------------------------------------------------------------------
 # 앱 생성
 # ---------------------------------------------------------------------------
+async def auto_collector():
+    """기상청 실황을 주기적으로 조회해 weather_logs 에 자동 적재 (같은 관측 시각은 1건만)."""
+    while True:
+        try:
+            weather = await asyncio.to_thread(get_current_weather)
+            if weather.is_live:
+                await asyncio.to_thread(save_weather, weather)
+        except Exception as e:  # noqa: BLE001 — 수집 실패가 서버를 멈추지 않도록
+            add_log("collector", f"자동 수집 실패: {e.__class__.__name__}", "ERROR")
+        await asyncio.sleep(config.COLLECT_INTERVAL_SEC)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     db.init_db()
     add_log("system", f"SQLite 준비 완료 — {db.DB_PATH.name} ({db.count_weather_logs()}건)")
+    if config.KMA_SERVICE_KEY:
+        add_log("system", f"기상청 API 연동 — 격자 nx={config.KMA_NX}, ny={config.KMA_NY}")
+    else:
+        add_log("system", "KMA_SERVICE_KEY 미설정 → Open-Meteo 로 대체", "WARN")
     add_log("system", "myAISky sandbox booted — 24/7 monitoring active")
+    task = asyncio.create_task(auto_collector())
     yield
+    task.cancel()
 
 
 app = FastAPI(
@@ -103,8 +124,16 @@ class WeatherLogCreate(BaseModel):
 
 
 def save_weather(weather: WeatherResponse) -> WeatherLogRecord:
-    record = db.insert_weather_log(weather.temperature, weather.condition, now_kst())
-    add_log("db-agent", f"weather_logs #{record['id']} 적재 — {record['temperature']}°C / {record['condition']}")
+    """기상청 실측 데이터는 관측 시각을 timestamp 로 저장하고, 같은 관측 시각이 이미 있으면 건너뛴다."""
+    if weather.is_live:
+        existing = db.find_by_timestamp(weather.observed_at)
+        if existing:
+            return WeatherLogRecord(**existing)
+        ts = datetime.fromisoformat(weather.observed_at)
+    else:
+        ts = now_kst()
+    record = db.insert_weather_log(weather.temperature, weather.condition, ts)
+    add_log("db-agent", f"weather_logs #{record['id']} 적재 — {record['temperature']}°C / {record['condition']} ({weather.source})")
     return WeatherLogRecord(**record)
 
 
@@ -125,8 +154,11 @@ def api_weather(
     lon: float = Query(DEFAULT_LON, ge=-180, le=180, description="경도"),
     city: str = Query(DEFAULT_CITY, max_length=50, description="표시용 도시명"),
 ):
+    """현재 날씨 (기상청 실황 우선). 기상청 실측 데이터면 SQLite 에 자동 적재."""
     weather = get_current_weather(lat, lon, city)
     add_log("weather-agent", f"{city} {weather.temperature}°C · {weather.condition} ({weather.source})")
+    if weather.is_live:
+        save_weather(weather)
     return weather
 
 
