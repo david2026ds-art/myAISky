@@ -31,7 +31,9 @@ from backend.weather import (  # noqa: E402
     DEFAULT_LAT,
     DEFAULT_LON,
     WeatherResponse,
+    _safe_error,
     get_current_weather,
+    kma_status,
     now_kst,
     set_warning_logger,
 )
@@ -158,7 +160,10 @@ def api_weather(
     weather = get_current_weather(lat, lon, city)
     add_log("weather-agent", f"{city} {weather.temperature}°C · {weather.condition} ({weather.source})")
     if weather.is_live:
-        save_weather(weather)
+        try:
+            save_weather(weather)
+        except Exception as e:  # noqa: BLE001 — DB 적재 실패가 날씨 응답을 깨뜨리지 않도록
+            add_log("db-agent", f"weather_logs 적재 실패: {e.__class__.__name__}: {_safe_error(e)}", "ERROR")
     return weather
 
 
@@ -239,7 +244,7 @@ def api_report():
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "time": now_kst().isoformat(timespec="seconds"), "db": db.DB_PATH.name}
+    return {"status": "ok", "time": now_kst().isoformat(timespec="seconds"), "db": db.DB_PATH.name, "kma": kma_status()}
 
 
 if __name__ == "__main__":

@@ -37,6 +37,16 @@ def find_by_timestamp(timestamp: str) -> Optional[dict]:
     return dict(row) if row else None
 
 
+def find_latest_observation() -> Optional[dict]:
+    """가장 최근의 기상청 실측 적재분(정시 관측 시각 'YYYY-MM-DDTHH:00:00+09:00')을 읽기 전용으로 조회."""
+    with closing(get_connection()) as conn:
+        row = conn.execute(
+            "SELECT * FROM weather_logs WHERE timestamp LIKE '____-__-__T__:00:00+09:00' "
+            "ORDER BY timestamp DESC LIMIT 1"
+        ).fetchone()
+    return dict(row) if row else None
+
+
 def insert_weather_log(temperature: float, condition: str, timestamp: datetime) -> dict:
     """기상 데이터 1건 적재. 값은 파라미터 바인딩(?)으로 전달해 SQL 인젝션을 방지."""
     with closing(get_connection()) as conn, conn:
